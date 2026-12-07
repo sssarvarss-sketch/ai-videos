@@ -4,7 +4,7 @@
 # Sources: stock video / image URLs (Pexels, Pixabay, Wikimedia Commons) or generated gradient.
 # Text: Pillow overlays (DejaVu Sans Bold: Latin incl. Ş Ç Ö Ğ, Cyrillic, Turkish).
 # Audio: optional voice (mp3 URL) + music (music/*.mp3 in repo or a soft generated pad).
-import json, os, sys, re, random, subprocess, urllib.request, glob, math, shutil, time, traceback
+import json, os, sys, re, random, subprocess, urllib.request, urllib.parse, glob, math, shutil, time, traceback
 
 W, H, FPS = 1080, 1920, 30
 XF = 0.45  # transition length (s)
@@ -191,9 +191,9 @@ def end_png(path, job):
     cr = clean(job.get("credits", ""))
     if cr:
         f = font(26, False)
-        for k, l in enumerate(wrap(d, cr, f, W - 160)[:3]):
+        for k, l in enumerate(wrap(d, cr, f, W - 160)[:5]):
             lw = d.textlength(l, font=f)
-            d.text((W / 2 - lw / 2, H - 200 + k * 34), l, font=f, fill=(255, 255, 255, 170))
+            d.text((W / 2 - lw / 2, H - 250 + k * 34), l, font=f, fill=(255, 255, 255, 170))
     img.save(path)
 
 
@@ -222,6 +222,86 @@ def scene_clip(i, src, dur, ovl, out, tmp):
     run(["ffmpeg", "-y", "-loglevel", "error"] + base + ["-loop", "1", "-framerate", str(FPS), "-i", ovl, "-filter_complex", fc, "-map", "[v]", "-t", "%.3f" % dur, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", out])
 
 
+UA = {"User-Agent": "AIMarketingVideo/1.0 (GitHub Actions; video renderer)"}
+BAD_TITLE = re.compile(r"map|plan\b|diagram|logo|flag|coat of arms|drawing|scheme|stamp|banknote|coin|portrait|selfie|people|crowd|children|kids|interior|ceiling|detail", re.I)
+
+
+def get_json(url):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=40) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def add_credit(job, text):
+    cr = [c.strip() for c in str(job.get("credits") or "").split(" · ") if c.strip()]
+    if text and text not in cr:
+        cr.append(text)
+    job["credits"] = " · ".join(cr)[:260]
+
+
+COMMONS_SEEN = set()
+
+
+def commons_image(job, q, path):
+    """Real landmark photo from Wikimedia Commons (free licence), landscape, >=1600 px."""
+    url = ("https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=30&gsrsearch="
+           + urllib.parse.quote(q + " filetype:bitmap") + "&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiextmetadatafilter=LicenseShortName|Artist&iiurlwidth=1600")
+    pages = (get_json(url).get("query") or {}).get("pages") or {}
+    cands = []
+    for pg in sorted(pages.values(), key=lambda p: p.get("index", 0)):
+        ii = (pg.get("imageinfo") or [{}])[0]
+        m = ii.get("extmetadata") or {}
+        lic = str((m.get("LicenseShortName") or {}).get("value", "")).strip()
+        who = re.sub(r"<[^>]+>", "", str((m.get("Artist") or {}).get("value", "")))
+        who = re.sub(r"\s+", " ", who).strip()[:40]
+        w, h = int(ii.get("width") or 0), int(ii.get("height") or 1)
+        if not ii.get("thumburl") or "jpeg" not in str(ii.get("mime", "")) or w < 1600 or w < h * 1.15:
+            continue
+        if not re.match(r"^(cc0|public domain|pd\b|cc[ -]by)", lic, re.I) or BAD_TITLE.search(str(pg.get("title", ""))):
+            continue
+        if ii["thumburl"] in COMMONS_SEEN:
+            continue
+        cands.append((ii["thumburl"], (who + " · " if who else "") + lic))
+    if not cands:
+        raise RuntimeError("no commons image for " + q)
+    u, cr = random.Random(str(job.get("id")) + q).choice(cands[:8])
+    COMMONS_SEEN.add(u)
+    fetch(u, path)
+    add_credit(job, cr + " · Wikimedia Commons")
+    return path
+
+
+MOOD_Q = {
+    "calm": ["oriental instrumental", "piano instrumental", "ambient cinematic", "world music instrumental"],
+    "warm": ["oriental instrumental", "middle eastern instrumental", "acoustic guitar instrumental", "ethnic instrumental"],
+    "upbeat": ["upbeat instrumental", "happy acoustic", "uplifting instrumental", "world music upbeat"],
+}
+
+
+def openverse_music(job, tmp):
+    """Free-licence (CC0 / CC BY) instrumental track from Openverse, preferring Jamendo musicians."""
+    rnd = random.Random(str(job.get("id")))
+    q = rnd.choice(job.get("music_q") or MOOD_Q.get(job.get("mood"), MOOD_Q["calm"]))
+    j = get_json("https://api.openverse.org/v1/audio/?category=music&license=cc0,pdm,by&page_size=20&q=" + urllib.parse.quote(q))
+    bad = re.compile(r"vocal|voice|speech|podcast|sound ?effect|sfx|noise|asmr|rap|remix", re.I)
+    res = []
+    for x in j.get("results") or []:
+        d = int(x.get("duration") or 0)
+        txt = str(x.get("title", "")) + " " + " ".join(t.get("name", "") for t in (x.get("tags") or []))
+        if x.get("url", "").startswith("https") and 40000 <= d <= 480000 and str(x.get("license")) in ("cc0", "pdm", "by") and not bad.search(txt):
+            res.append(x)
+    jm = [x for x in res if x.get("source") == "jamendo"]
+    if len(jm) >= 3:
+        res = jm
+    if not res:
+        raise RuntimeError("no openverse music")
+    x = rnd.choice(res)
+    p = fetch(x["url"], os.path.join(tmp, "music_ov"))
+    lic = "CC BY " + str(x.get("license_version") or "") if x.get("license") == "by" else str(x.get("license")).upper()
+    add_credit(job, "Music: " + str(x.get("title", ""))[:40] + (" — " + str(x.get("creator"))[:30] if x.get("creator") else "") + " (" + lic.strip() + ")")
+    return p
+
+
 # Soft fallback music when music/*.mp3 is empty: a slow 4-chord progression (warm pad + gentle arpeggio).
 CHORDS = {
     "calm": [[220.0, 261.63, 329.63], [174.61, 220.0, 261.63], [196.0, 246.94, 293.66], [164.81, 196.0, 246.94]],
@@ -240,6 +320,13 @@ def music(job, total, tmp):
                 return ["-stream_loop", "-1", "-i", p], 0.16
         except Exception as e:
             print("auto music skipped:", e)
+    if not files and job.get("music_auto", True):  # nothing uploaded and no auto track from the bot: try Openverse from here
+        try:
+            p = openverse_music(job, tmp)
+            if probe_dur(p) >= 20:
+                return ["-stream_loop", "-1", "-i", p], 0.16
+        except Exception as e:
+            print("openverse music skipped:", e)
     if files:
         pick = [f for f in files if os.path.basename(f).lower().startswith((mood + "_", "any_"))] or [f for f in files if mood in os.path.basename(f).lower()] or files
         return ["-stream_loop", "-1", "-i", random.Random(job.get("id", "")).choice(pick)], 0.16
@@ -295,6 +382,11 @@ def render(job, outdir):
         src = s.get("src") or {}
         t = src.get("type")
         got = None
+        if t == "commons" and src.get("q"):
+            try:
+                got = {"type": "image", "path": commons_image(job, src["q"], os.path.join(tmp, "src%d.jpg" % i))}
+            except Exception as e:
+                print("scene", i, "commons failed:", e)
         if t in ("video", "image") and src.get("url"):
             ext = ".mp4" if t == "video" else ".jpg"
             try:
@@ -316,6 +408,8 @@ def render(job, outdir):
         out = os.path.join(tmp, "c%d.mp4" % i)
         scene_clip(i, srcs[i], durs[i], ov, out, tmp)
         clips.append(out)
+    # music is chosen before the end card so its credit can be shown there
+    mus, mvol = music(job, sum(durs) + END + XF - XF * n + 1, tmp)
     # end card
     bg = os.path.join(tmp, "bgend.jpg")
     gradient_png(bg, pal, str(job.get("id")) + "end")
@@ -342,7 +436,6 @@ def render(job, outdir):
     else:
         shutil.copy(clips[0], joined)
     # audio
-    mus, mvol = music(job, total + 1, tmp)
     final = os.path.join(outdir, jid + ".mp4")
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", joined] + mus
     if voice:
