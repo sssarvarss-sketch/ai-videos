@@ -1,0 +1,50 @@
+name: render-video
+# AI Marketing bot: Apps Script sends a job (repository_dispatch "render").
+# The video is rendered here for free and published to the gh-pages branch (GitHub Pages): v/<id>.mp4 + v/<id>.json
+on:
+  repository_dispatch:
+    types: [render]
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: render-pages
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core python3-pil > /dev/null
+      - name: Render
+        env:
+          JOB: ${{ toJson(github.event.client_payload.job) }}
+        run: |
+          if [ -z "$JOB" ] || [ "$JOB" = "null" ]; then JOB='{"id":"selftest","brand":"AI Marketing","hook":"Test video","cta":"OK","scenes":[{"text":"Hello"}]}'; fi
+          JOB="$JOB" /usr/bin/python3 render.py - out
+      - name: Publish to gh-pages (keeps the newest 40 videos)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir site && cd site
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin gh-pages; then git checkout -q -b gh-pages FETCH_HEAD; else git checkout -q --orphan gh-pages; fi
+          mkdir -p v
+          cp ../out/* v/
+          # ids start with yyMMddHHmm, so name order = time order
+          ls v/*.mp4 2>/dev/null | sort -r | tail -n +41 | while read f; do rm -f "$f" "${f%.mp4}.json"; done
+          ls v/*.json 2>/dev/null | sort -r | tail -n +81 | xargs -r rm -f
+          touch .nojekyll
+          printf '<!doctype html><meta charset="utf-8"><title>videos</title><p>AI Marketing videos</p>' > index.html
+          git checkout -q --orphan fresh
+          git add -A
+          git -c user.name="video-bot" -c user.email="video-bot@users.noreply.github.com" commit -q -m "videos"
+          git push -q -f origin fresh:gh-pages
+          curl -s -o /dev/null -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/pages/builds" || true
