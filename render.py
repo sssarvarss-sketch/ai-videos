@@ -203,6 +203,21 @@ def scene_clip(i, src, dur, ovl, out, tmp):
     if src["type"] == "video":
         base = ["-stream_loop", "-1", "-i", src["path"]]
         vf = "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,eq=brightness=-0.03:saturation=1.08,%s" % (W, H, W, H, vf_tail)
+    elif src.get("fit") == "blur":
+        # whole photo visible (real-estate / product photos): blurred backdrop + slow pan of the full photo
+        from PIL import Image
+        iw, ih = Image.open(src["path"]).size
+        base = ["-loop", "1", "-framerate", str(FPS), "-i", src["path"]]
+        s = min(W * 1.08 / iw, H * 0.70 / ih)
+        fw, fh = max(2, int(iw * s) // 2 * 2), max(2, int(ih * s) // 2 * 2)
+        cw = min(fw, W) // 2 * 2
+        ox, oy = (W - cw) // 2, max(0, (H - fh) // 2 - 90)
+        vf = None
+        fc = ("[0:v]split=2[a][f];[a]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,boxblur=28:2,eq=brightness=-0.12:saturation=0.9,setsar=1[bg];"
+              "[f]scale=%d:%d,crop=%d:%d:x='(in_w-%d)*t/%.3f':y=0,setsar=1[fg];[bg][fg]overlay=%d:%d,%s[b];"
+              "[1:v]format=rgba,fade=t=in:st=0.15:d=0.45:alpha=1[o];[b][o]overlay=0:0:shortest=1,format=yuv420p[v]") % (W, H, W, H, fw, fh, cw, fh, cw, dur, ox, oy, vf_tail)
+        run(["ffmpeg", "-y", "-loglevel", "error"] + base + ["-loop", "1", "-framerate", str(FPS), "-i", ovl, "-filter_complex", fc, "-map", "[v]", "-t", "%.3f" % dur, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", out])
+        return
     else:
         from PIL import Image
         iw, ih = Image.open(src["path"]).size
@@ -352,7 +367,7 @@ def render(job, outdir):
     os.makedirs(tmp, exist_ok=True)
     os.makedirs(outdir, exist_ok=True)
     pal = job.get("pal") or ["#0f3d3e", "#1f6f6b", "#f2b134", "#ffffff"]
-    scenes = [s for s in (job.get("scenes") or []) if isinstance(s, dict)][:6]
+    scenes = [s for s in (job.get("scenes") or []) if isinstance(s, dict)][:max(1, min(12, int(job.get("max") or 6)))]
     if not scenes:
         scenes = [{"text": job.get("hook", "")}]
     # voice
@@ -375,6 +390,8 @@ def render(job, outdir):
         durs = [max(2.4, content * w / sw) for w in weights]
     else:
         durs = [max(2.6, min(4.6, 1.6 + len(clean(s.get("text", ""))) / 22.0)) for s in scenes]
+    if job.get("sdur") and not voice:
+        durs = [max(2.0, min(6.0, float(job["sdur"]))) for s in scenes]
     durs = [d + XF for d in durs]  # transitions eat XF from each joint
     # backgrounds
     srcs = []
@@ -394,6 +411,8 @@ def render(job, outdir):
                 if t == "video" and probe_dur(p) < 0.5:
                     raise RuntimeError("bad video")
                 got = {"type": t, "path": p}
+                if t == "image" and (src.get("fit") or job.get("fit")) == "blur":
+                    got["fit"] = "blur"
             except Exception as e:
                 print("scene", i, "source failed:", e)
         if not got:
