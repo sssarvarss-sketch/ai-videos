@@ -1150,6 +1150,7 @@ class Clip:
         return im.resize((max(1, round((x1 - x0) * z)), max(1, round(height))), Image.LANCZOS if z < 1 else Image.BICUBIC)
 
 
+CHIN = {"m": 0.468, "n": 0.457, "g": 0.418, "l": 0.464, "s": 0.543, "r": 0.427, "j": 0.429, "t": 0.376}  # where the chin is in the picture: the words stay under it
 FIRM = "mnglsrjt"  # presenters made for firms: one still picture each, bl/f_<letter>.webp = picture | mask | jacket
 
 
@@ -1889,14 +1890,14 @@ def shots_of(S, cast, seed):
         L = s["t1"] - s["t0"]
         last = i == len(S) - 1
         A = pl[4] if last else pl[i % 4]
-        duo = many and all(cast.has(h, "c") and cast.has(h, "p") for h in mate(s["h"]))
+        duo = many and s["h"] not in FIRM and all(cast.has(h, "c") and cast.has(h, "p") for h in mate(s["h"]))
         if not duo:
             A = [a for a in A if a not in "bd"] or ["p", "c"]
         A = [a for a in A if a in "cbd" or cast.has(s["h"], a)] or ["c"]
         if len(A) == 1 and L > 4.6 and A[0] not in "cd":
             A = A + ["d" if duo and i % 2 else "c"]
         if s["h"] in FIRM:
-            A = A if L >= 2.5 else A[:1]
+            A = ["c"] if i == len(S) - 1 else A if L >= 2.5 else A[:1]  # the number is on the last picture: nothing else beside it
         elif s.get("f") in NEAR and (s.get("v") or s.get("mov")):
             A = ["d" if duo and i % 2 else "c"]
         elif s.get("mov") and not many and not s.get("fest") and not set(A) & set("ps") and sum(1 for x in R if x["a"] in "ps") < 2:
@@ -2039,6 +2040,12 @@ def together(im, cast, sh, q, L, t, w, hh=1190):
         over(im, g, x - g.width / 2, GY - g.height)  # the feet stay where they stand
 
 
+def far(im):
+    """the place behind the firm's presenter is out of focus: no foreign face beside the head"""
+    b = im.resize((W // 8, H // 8), Image.BOX).filter(ImageFilter.GaussianBlur(2.6)).resize((W, H), Image.BICUBIC)
+    im.paste(Image.blend(b, Image.new("RGB", (W, H), (18, 22, 30)), 0.10))
+
+
 def person(im, cast, sh, q, L, t, w, wall, ph, orbit):
     """draws the wall, the presenter and the work he or she shows"""
     a, side = sh["a"], sh["side"]
@@ -2067,6 +2074,8 @@ def person(im, cast, sh, q, L, t, w, wall, ph, orbit):
         return
     if a == "c":
         im.paste(wall.frame(t, 26 * math.sin(t * 0.5), 1.0 + 0.05 * q / L))
+        if sh["h"] in FIRM:
+            far(im)
         e, G = sh.get("e", 0), cast.bodies(sh["h"])
         if G and sh.get("g", 0) % 3 != 2:
             f, fw, fh, ey = actor(cast, G[sh["g"] % len(G)], sh["s"] * 1.7)
@@ -2075,6 +2084,8 @@ def person(im, cast, sh, q, L, t, w, wall, ph, orbit):
             f, fw, fh, ey = fc.talk(fc.at(t + sh["s"] * 0.7, 9), w), fc.w, fc.h, fc.eye
         z0, z1 = [(1.0, 1.07), (1.16, 1.09), (1.04, 1.12)][(sh["s"] + side) % 3]
         z = (z0 + (z1 - z0) * ease(q / L)) * W / fw
+        if sh["h"] in FIRM:
+            z = max(z, (1 + 0.04 * ease(q / L)) * (H * 1.02 - 1285) / ((1 - CHIN[sh["h"]]) * fh))
         # the whole person sways and leans, as people do when they talk
         m_ = MOOD["on"] if MOOD["on"] is not None else (0, 0, 0, 0)
         r = math.radians(1.1 * math.sin(t * 1.05 + sh["s"]) + 0.7 * m_[3])
@@ -2089,15 +2100,16 @@ def person(im, cast, sh, q, L, t, w, wall, ph, orbit):
         return
     if sh["h"] in FIRM:  # the presenter beside the product
         im.paste(wall.frame(t, 34 * math.sin(t * 0.6), 1.03, 1))
+        far(im)
         up = back(q / 0.5)
         fc = cast.face(sh["h"])
         f = fc.talk(fc.at(t + sh["s"] * 0.7, 9), w)
-        k = W / fc.w * 0.78
+        k = max(W / fc.w * 0.78, (H + 22 - 1395) / ((1 - CHIN[sh["h"]]) * fc.h))
         f = f.resize((int(f.width * k), int(f.height * k)), Image.BICUBIC)
-        over(im, f, sx(350) - f.width / 2 + 5 * math.sin(t * 0.9), H + 22 - f.height + 6 * sh.get("e", 0))
+        over(im, f, sx(320) - f.width / 2 + 5 * math.sin(t * 0.9), H + 22 - f.height + 6 * sh.get("e", 0))
         if ph:
             p = ph.img(0, (3 if side else -3) + 1.1 * math.sin(t * 1.1))
-            im.paste(p, (int(sx(765) - p.width / 2 + (1 - up) * (-560 if side else 560)), int(700 - p.height / 2 + 9 * math.sin(t * 1.4))), p)
+            im.paste(p, (int(sx(790) - p.width / 2 + (1 - up) * (-560 if side else 560)), int(700 - p.height / 2 + 9 * math.sin(t * 1.4))), p)
         return
     G = cast.bodies(sh["h"]) if a in "ps" else []
     if G:  # shows the work and explains it with the hands
@@ -2398,7 +2410,7 @@ def render(job, out):
             if g:
                 hi = max([j for j, x in enumerate(g) if q >= x[0] - 0.03] or [0])
                 c = cap_img(g, hi, cache)
-                paste(im, c, 0, 1345 - 45 * (c.height > 140))
+                paste(im, c, 0, 1345 - 45 * (c.height > 140) + 110 * (sh["h"] in FIRM and sh["a"] == "p"))
         if end:
             u = back((q - s["d"] * 0.35) / 0.45)
             pl = 1 + 0.02 * math.sin(t * 7)
