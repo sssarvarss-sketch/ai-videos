@@ -1,0 +1,101 @@
+name: bloger-video
+# YESBEK bot: Apps Script puts the job to gh-pages (m/<id>.json) and sends repository_dispatch "bloger".
+# The video is made here for free and published to gh-pages: v/<id>.mp4 + v/<id>.json
+on:
+  repository_dispatch:
+    types: [bloger]
+permissions:
+  contents: write
+  pages: write
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg and Python tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-inter fonts-dejavu-core python3-numpy python3-pil python3-pip > /dev/null
+          sudo apt-get install -y -qq fluidsynth fluid-soundfont-gm > /dev/null || echo "simple music"
+          /usr/bin/python3 -m pip install -q --break-system-packages praat-parselmouth || echo "voice stays as it is"
+      - name: Living faces (kept between the runs)
+        id: yuz
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ~/yuz
+          key: yuz-${{ hashFiles('yuz/*') }}
+      - name: Prepare the faces (only the first time)
+        id: prep
+        if: steps.yuz.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        run: /usr/bin/python3 yuz/yuz.py "$HOME/yuz"
+      - name: Keep the faces
+        if: steps.yuz.outputs.cache-hit != 'true' && steps.prep.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/yuz
+          key: yuz-${{ hashFiles('yuz/*') }}
+      - name: Render
+        env:
+          ID: ${{ github.event.client_payload.id }}
+        run: |
+          set -e
+          case "$ID" in *[!a-z0-9]*|"") echo "bad id"; exit 1;; esac
+          git fetch -q --depth 1 origin gh-pages
+          git show "FETCH_HEAD:m/$ID.json" > job.json
+          which google-chrome chromium || true
+          if [ -f "$HOME/yuz/tayyor" ]; then
+            # the living faces; if anything goes wrong, the same video is made the old way
+            export LPDIR="$HOME/yuz" PYTHONPATH="$PWD/yuz"
+            timeout 70m /usr/bin/python3 bloger.py job.json out || true
+            if [ -f "out/$ID.json" ]; then exit 0; fi
+            echo "faces failed: the old way"
+            rm -rf out
+          fi
+          LIVE=0 /usr/bin/python3 bloger.py job.json out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: out
+          retention-days: 1
+  publish:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:  # only the short publishing waits for the other videos, not the long rendering
+      group: render-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: video
+          path: out
+      - name: Publish to gh-pages (keeps the newest 60 videos)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ github.event.client_payload.id }}
+        run: |
+          set -e
+          mkdir site && cd site
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin gh-pages
+          git checkout -q -b gh-pages FETCH_HEAD
+          mkdir -p v
+          rm -f "m/$ID.json"
+          ls m/*.json 2>/dev/null | sort -r | tail -n +9 | xargs -r rm -f
+          cp ../out/* v/
+          # ids start with yyMMddHHmm, so name order = time order
+          ls v/*.mp4 2>/dev/null | sort -r | tail -n +61 | while read f; do rm -f "$f" "${f%.mp4}.json"; done
+          ls v/*.json 2>/dev/null | sort -r | tail -n +121 | xargs -r rm -f
+          touch .nojekyll
+          printf '<!doctype html><meta charset="utf-8"><title>videos</title><p>AI Marketing videos</p>' > index.html
+          git checkout -q --orphan fresh
+          git add -A
+          git -c user.name="video-bot" -c user.email="video-bot@users.noreply.github.com" commit -q -m "videos"
+          git push -q -f origin fresh:gh-pages
+          curl -s -o /dev/null -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/pages/builds" || true
